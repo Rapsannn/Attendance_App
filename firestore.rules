@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Mengecek apakah pengguna sudah login
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Mengecek apakah pengguna mengakses dokumen miliknya sendiri
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Mengecek apakah pengguna memiliki role 'admin' (dengan pengecekan exists yang aman)
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // 1. Collection users/{userId}
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      // Registrasi: hanya pemilik, role WAJIB 'participant', timestamp dari server
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role == 'participant'
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // Edit profil: hanya ubah nama/telepon milik sendiri, role/uid/email/createdAt terkunci
+      allow update: if isOwner(userId)
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.updatedAt == request.time
+        && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['role', 'uid', 'email', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 2. Collection attendance_sessions/{sessionId}
+    match /attendance_sessions/{sessionId} {
+      // Admin dapat melihat seluruh sesi; Peserta hanya dapat melihat sesi selain draft
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.status in ['published', 'completed', 'cancelled']);
+
+      // Hanya admin yang boleh membuat, mengubah, atau menghapus sesi
+      allow create, update, delete: if isAdmin();
+    }
+
+    // 3. Collection attendance_records/{recordId}
+    match /attendance_records/{recordId} {
+      // Admin dapat melihat seluruh presensi; Peserta hanya dapat membaca miliknya sendiri
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.participantUid == request.auth.uid);
+
+      // Check-in: validasi UID, docId deterministik, serverTimestamp, jadwal sesi & status dari server time
+      allow create: if isSignedIn()
+        && request.resource.data.participantUid == request.auth.uid
+        && recordId == (request.resource.data.sessionId + '_' + request.auth.uid)
+        && request.resource.data.checkInAt == request.time
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.checkOutAt == null
+        && request.resource.data.checkOutStatus == 'not_yet'
+        && request.resource.data.checkInPhotoPath == ('attendance_photos/' + request.resource.data.sessionId + '_' + request.auth.uid + '_checkin')
+        && exists(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId))
+        && get(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId)).data.status == 'published'
+        && request.time >= get(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId)).data.checkInOpensAt
+        && request.time <= get(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId)).data.checkInClosesAt
+        && (
+          (request.time <= get(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId)).data.checkInOnTimeUntil
+            && request.resource.data.checkInStatus == 'on_time')
+          ||
+          (request.time > get(/databases/$(database)/documents/attendance_sessions/$(request.resource.data.sessionId)).data.checkInOnTimeUntil
+            && request.resource.data.checkInStatus == 'late')
+        );
+
+      // Check-out: wajib sudah check-in, belum check-out, serverTimestamp, jadwal & status dari server time
+      allow update: if isSignedIn()
+        && resource.data.participantUid == request.auth.uid
+        && resource.data.checkInAt != null
+        && resource.data.checkOutAt == null
+        && request.resource.data.checkOutAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.checkOutPhotoPath == ('attendance_photos/' + resource.data.sessionId + '_' + request.auth.uid + '_checkout')
+        && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['sessionId', 'participantUid', 'participantName', 'checkInAt', 'checkInStatus', 'checkInPhotoPath', 'createdAt'])
+        && exists(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId))
+        && get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.status == 'published'
+        && request.time >= get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.checkOutOpensAt
+        && request.time <= get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.checkOutClosesAt
+        && (
+          (request.time <= get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.checkOutDueAt
+            && request.resource.data.checkOutStatus == 'on_time')
+          ||
+          (request.time > get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.checkOutDueAt
+            && request.resource.data.checkOutStatus == 'late')
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // 4. Collection attendance_photos/{photoId}
+    match /attendance_photos/{photoId} {
+      // Hanya pemilik foto atau admin yang berhak mengakses foto presensi
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.participantUid == request.auth.uid);
+
+      // Hanya pemilik yang dapat mengunggah foto presensinya sendiri dengan format photoId valid
+      allow create: if isSignedIn()
+        && request.resource.data.participantUid == request.auth.uid
+        && request.resource.data.type in ['checkin', 'checkout']
+        && photoId == (request.resource.data.sessionId + '_' + request.auth.uid + '_' + request.resource.data.type)
+        && request.resource.data.base64Data is string
+        && request.resource.data.base64Data.size() > 0;
+
+      // Mengizinkan unggah ulang hanya jika presensi terkait belum terkunci/tercatat
+      allow update: if isSignedIn()
+        && resource.data.participantUid == request.auth.uid
+        && request.resource.data.participantUid == request.auth.uid
+        && request.resource.data.type == resource.data.type
+        && request.resource.data.sessionId == resource.data.sessionId
+        && (
+          (resource.data.type == 'checkin'
+            && !exists(/databases/$(database)/documents/attendance_records/$(resource.data.sessionId + '_' + request.auth.uid)))
+          ||
+          (resource.data.type == 'checkout'
+            && exists(/databases/$(database)/documents/attendance_records/$(resource.data.sessionId + '_' + request.auth.uid))
+            && get(/databases/$(database)/documents/attendance_records/$(resource.data.sessionId + '_' + request.auth.uid)).data.checkOutAt == null)
+        );
+
+      allow delete: if false;
+    }
+  }
+}
